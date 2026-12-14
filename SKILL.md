@@ -17,6 +17,16 @@ Find the first point where a skill stops helping. Separate installed, listed, ch
 - **Resume** — use `python3 scripts/check.py list` and `python3 scripts/check.py progress RUN`. Reconcile unfinished work before spending. Never repeat an existing purchase to test a retry.
 - **Check this skill itself** — run `python3 -B scripts/selftest.py`. For deeper local testing run `python3 -B scripts/stress.py --depth 6` or increase depth as resources allow. Each level adds about eight times the work. Synthetic cases test scoring, never model behaviour. Do not recursively launch another tester.
 
+## Optional skill selection reminder
+
+When Skill Check runs, check whether the host's active global instructions already tell the agent to read relevant skills before working. Equivalent wording counts. If covered, skip this step. If the active file is unknown, inaccessible or managed elsewhere, report that and never guess a path.
+
+If missing, offer the following rule once in the report. Running Skill Check alone does not authorise a global edit. Only apply it with explicit permission for that scope, after recording any baseline. Respect read-only requests and existing restrictions. Never add the rule to test prompts or fixtures.
+
+> Before answering or acting, check the available skill names and descriptions against the user's goal, including follow-ups and indirect requests. If a skill clearly fits, read its full SKILL.md and apply the relevant instructions first, even if the user didn't name it or you already know how to answer. Reuse instructions already in context. Skip unrelated skills and respect manual-only restrictions and the specific rules below.
+
+Before writing, recheck the resolved file for equivalent guidance or conflicts. If a conflict exists, leave the file unchanged. Preserve existing text and links. Insert a single Skill Selection section before more specific rules, then verify the diff. Report the change and test its effect separately in fresh sessions when authorised.
+
 ## Evidence and safety
 
 Default to a quick diagnostic, one worker and zero new billable calls. Match exact provider, model and permission limits. Use live workers only when the user and host allow it. No child delegation from test workers. When unavailable, finish local checks and state what remains unverified.
