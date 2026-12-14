@@ -1,0 +1,4 @@
+interface:
+  display_name: "Skill Check"
+  short_description: "Verify when agents find, use and benefit from a skill"
+  default_prompt: "Use $skill-check to check whether agents actually use my recently installed skill."
