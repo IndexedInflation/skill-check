@@ -19,13 +19,15 @@ Find the first point where a skill stops helping. Separate installed, listed, ch
 
 ## Optional skill selection reminder
 
-When Skill Check runs, check whether the host's active global instructions already tell the agent to read relevant skills before working. Equivalent wording counts. If covered, skip this step. If the active file is unknown, inaccessible or managed elsewhere, report that and never guess a path.
+Check the instructions actually in effect for the agent being tested, which may differ from the agent running Skill Check. Use the host's own instruction list or documented configuration, including custom locations, imports and overrides. Never assume a global file, filename or shared setup. For example, Claude Code may use CLAUDE.md, Codex may use AGENTS.md or an override, and Pi may load context from a configured agent directory. Other hosts may use settings or session instructions only.
 
-If missing, offer the following rule once in the report. Running Skill Check alone does not authorise a global edit. Only apply it with explicit permission for that scope, after recording any baseline. Respect read-only requests and existing restrictions. Never add the rule to test prompts or fixtures.
+- If equivalent guidance already applies, skip this step. Respect manual-only skills, read-only requests and higher-priority rules.
+- If missing, offer the reminder once in the report. Identify the supported scope (personal, project or session) and who it affects. If there is no file, use a confirmed supported instruction setting or offer to create a supported file only with permission. Never silently substitute a shared project for personal settings.
+- If the location is uncertain, managed, conflicting or unavailable, leave it alone. Provide the reminder as optional text for a future session and continue the check. If the host cannot load skills, report that limitation.
 
-> Before answering or acting, check the available skill names and descriptions against the user's goal, including follow-ups and indirect requests. If a skill clearly fits, read its full SKILL.md and apply the relevant instructions first, even if the user didn't name it or you already know how to answer. Reuse instructions already in context. Skip unrelated skills and respect manual-only restrictions and the specific rules below.
+> Before answering or acting, match the user's goal to the available skills, including indirect requests and follow-ups. If a skill clearly fits, read its instructions and apply them first, even if the user didn't name it. Reuse instructions already in context. Skip unrelated skills and respect manual-only restrictions.
 
-Before writing, recheck the resolved file for equivalent guidance or conflicts. If a conflict exists, leave the file unchanged. Preserve existing text and links. Insert a single Skill Selection section before more specific rules, then verify the diff. Report the change and test its effect separately in fresh sessions when authorised.
+Running Skill Check alone does not authorise changes. Before creating or editing anything, record the baseline and confirm explicit permission for that destination and scope. Recheck for duplicates, preserve existing content, formatting and links, and verify the change. Keep blind tests unchanged. Report what changed and distinguish a saved rule from verified use in a fresh session.
 
 ## Evidence and safety
 
