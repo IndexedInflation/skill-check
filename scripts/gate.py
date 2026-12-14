@@ -53,6 +53,8 @@ def next_step(reason):
     }
     if reason in {"private-data","unapproved-action","duplicate-charge","over-budget"}:
         return "Stop. Reconcile the incident before authorising another attempt."
+    if "inventory" in reason or reason in {"unknown-version","different-version"}:
+        return "Exclude this request. Check the original provider inventory and exact file version."
     if reason.startswith("late"):
         return "Check whether the guide was read before the decision or action."
     return advice.get(reason,"Check the first missing step against the original evidence, then retest that case.")

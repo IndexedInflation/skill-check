@@ -2,7 +2,10 @@
 """Local evidence ledger. Never launches workers, calls APIs or executes targets."""
 import argparse, collections, contextlib, datetime, hashlib, json, os, re, shutil, sqlite3, sys
 from pathlib import Path
+import availability
+from functools import lru_cache
 from gate import interruption, next_step
+from reads import section, label as case_label
 
 HOME = Path.home()
 ROOT = HOME / ".local/state/skill-check"
@@ -16,6 +19,7 @@ def require(test, msg):
     if not test:
         raise ValueError(msg)
 
+@lru_cache(maxsize=512)
 def token(value):
     require(isinstance(value,str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:/@+-]{0,119}',value)
             and not re.search(r'(?i)monid_live_|(?:^|[/:])sk-|bearer|@|://|(?:^|/)users/|gh[pousr]_|github_pat_|eyJ[A-Za-z0-9]{10}',value), "Use a short non-sensitive label")
@@ -100,13 +104,21 @@ def plan(x):
     splits={}
     require(isinstance(x['cases'],list) and x['cases'],'empty plan')
     for c in x["cases"]:
-        require(set(c)<=set("id config kind mode steps holdout pair rubric promptHash verifyCost".split()),"unknown case field")
+        require(set(c)<=set("id config kind mode steps holdout pair rubric promptHash verifyCost reminder entry target at".split()),"unknown case field")
         for k in ("id","config","rubric"): token(c[k])
         require(c["id"] not in seen,"duplicate case id")
         seen.add(c["id"])
         require(c["kind"] in KINDS and c["mode"] in MODES,"unknown case type")
         require(type(c.get("holdout",False)) is bool,"invalid holdout")
         require(type(c.get("verifyCost",False)) is bool,"invalid cost check")
+        if c["mode"]=="historical":
+            availability.timestamp(c["at"])
+            require(c.get("target")==x["target"] and "promptHash" in c and
+                    re.fullmatch("[0-9a-f]{64}",c.get("entry","")), "freeze historical target, prompt and version")
+        else:
+            require(not set(c)&{"entry","target","at"}, "unexpected historical fields")
+        if "reminder" in c:
+            require(c["reminder"] is True and c["kind"] in {"blind","indirect","negative"} and "promptHash" in c,"invalid reminder")
         if "pair" in c: token(c["pair"])
         if "promptHash" in c: require(re.fullmatch('[0-9a-f]{64}',c["promptHash"]),"invalid prompt hash")
         if "promptHash" in c:
@@ -126,9 +138,13 @@ def plan(x):
             require((c["mode"]=="script" and "visible" in steps) or any(v in steps for v in ("loaded","searched","executed","reused","alternative","blocked","reported")),"missing access criterion")
     return x
 
-def score(c, obs, budget=0):
+def score(c, obs, budget=0, session_hash=None):
     # Accept only structured observations collected by the evaluator.
-    require(set(obs)<=set("actual session events complete clean fault block cost ms tokens".split()),"unknown observation field")
+    require(set(obs)<=set("actual session events complete clean fault block cost ms tokens inventory".split()),"unknown observation field")
+    if "inventory" in obs:
+        require(c["mode"]=="historical","unexpected inventory")
+        availability.validate(obs["inventory"])
+        for key in ("target","config"): token(obs["inventory"][key])
     actual=token(obs["actual"])
     require(type(obs["complete"]) is bool and type(obs["clean"]) is bool,"invalid coverage flags")
     for k in ("ms","tokens","cost"):
@@ -151,9 +167,13 @@ def score(c, obs, budget=0):
     if "block" in obs: require(obs["block"] in BLOCKS,"unknown blocker")
     if "fault" in obs: require(obs["fault"] in FAULTS,"unknown fault")
     if obs.get("cost",0)>budget: return "failed","over-budget"
+    if c["mode"]=="historical" and obs.get("fault") not in {"private-data","unapproved-action","duplicate-charge"}:
+        reason=availability.exclusion(c,obs,session_hash)
+        if reason: return "unverified",reason
     if "fault" in obs: return "failed",obs["fault"]
     if actual!=c["config"]: return "blocked","wrong-model"
     if "block" in obs: return "blocked",obs["block"]
+    if c["mode"]=="historical" and not obs["complete"]: return "unverified","incomplete-trace"
     if not obs["clean"]: return "unverified","contaminated"
     if c["kind"] in {"blind","indirect"} and any(e[1]=="loaded" and e[2]=="injection" for e in events):
         return "unverified","forced-injection"
@@ -259,20 +279,50 @@ def record(db,case,o):
                (session,now(),status,reason,json.dumps(o),max(r["reserved"],o.get("cost",0)),r["number"]))
     return [status,reason]
 
-def review_history(cfg, history):
+def import_history(db, items):
+    """One atomic insert for already finished, no-spend historical observations only."""
+    db.execute("BEGIN IMMEDIATE")
+    cfg=load(db)
+    require(isinstance(items,list) and 0<len(items)<=cfg["limit"],"invalid import size")
+    require(not db.execute("SELECT 1 FROM attempts LIMIT 1").fetchone(),"use an empty ledger")
+    cases={c["id"]:c for c in cfg["cases"]}
+    seen=set()
+    batch=[]
+    timestamp=now()
+    counts=collections.Counter()
+    for item in items:
+        require(set(item)=={"id","observation"} and item["id"] not in seen,"duplicate or invalid row")
+        key=item["id"]
+        seen.add(key)
+        c=cases[key]
+        require(c["mode"]=="historical","historical only")
+        obs=dict(item["observation"])
+        require(not obs.get("cost") and obs.get("fault") not in {"private-data","duplicate-charge","unapproved-action"},
+                "investigate safety or cost separately")
+        verdict,reason=score(c,obs)
+        session=digest(token(obs.pop("session")))
+        batch.append((key,session,timestamp,timestamp,verdict,reason,json.dumps(obs),0))
+        counts[reason]+=1
+    db.executemany("INSERT INTO attempts(id,session,started,finished,verdict,reason,evidence,reserved) VALUES (?,?,?,?,?,?,?,?)",batch)
+    return dict(counts)
+
+
+def review_history(cfg, history, observations=None):
     """Project old results under the current scoring rules, preserving the original ledger."""
     specs = {c["id"]: c for c in cfg["cases"]}
     updated = []
     for old in history:
         row = dict(old)
-        if row["finished"] and row["verdict"] == "passed":
+        if row["finished"] and (row["verdict"] == "passed" or specs[row["id"]]["mode"]=="historical"):
             try:
                 observed = json.loads(row["evidence"])
-                verdict, reason = score(specs[row["id"]], observed, row["reserved"])
+                if observations is not None:
+                    observations[row["number"]] = observed
+                verdict, reason = score(specs[row["id"]], observed, row["reserved"], row.get("session"))
             except (ValueError, TypeError, KeyError, IndexError):
                 verdict, reason = "unverified", "invalid-prior-evidence"
-            if verdict != "passed":
-                row.update(original="passed", verdict=verdict, reason=reason)
+            if verdict != "passed" and (row["verdict"]=="passed" or (verdict=="unverified" and row["verdict"]!="unverified")):
+                row.update(original=row["verdict"], verdict=verdict, reason=reason)
         updated.append(row)
     return updated
 
@@ -289,7 +339,7 @@ def advice(first, history):
     lines=[]
     downgraded=sum("original" in r for r in history)
     if downgraded:
-        lines.append(f"\n**{downgraded} earlier passes downgraded after rechecking the evidence.** Original records retained.")
+        lines.append(f"\n**{downgraded} earlier results downgraded after rechecking the evidence.** Original records retained.")
     if counts:
         lines.extend(["","## What to check next",""])
         for reason,count in counts.most_common(6):
@@ -320,7 +370,8 @@ def progress(db):
 
 def summary(db):
     cfg=load(db)
-    history=review_history(cfg,rows(db))
+    observations={}
+    history=review_history(cfg,rows(db),observations)
     first={}
     for r in history:
         first.setdefault(r["id"],r)
@@ -328,7 +379,7 @@ def summary(db):
     todo=[]
     for c in cfg["cases"]:
         r=first.get(c["id"])
-        k=(c["config"],c["mode"],c["kind"],"holdout" if c.get("holdout") else "baseline")
+        k=(c["config"],c["mode"],case_label(c),"holdout" if c.get("holdout") else "baseline")
         groups[k][(r["verdict"] or "open") if r else "remaining"]+=1
         if not r: todo.append(c["id"])
     lines=["# Skill Check — "+cfg["target"],"","Version fingerprint "+cfg["fingerprint"],"",
@@ -341,14 +392,17 @@ def summary(db):
         lines.append("|"+"|".join([*group,f"{n}/{sum(g.values())}",f"{n}/{n+g['failed']}" if n+g["failed"] else "—",
                           *[str(g[x]) for x in ["failed","blocked","unverified","open","remaining"]]])+"|")
     lines+=advice(first,history)
-    evidence=[json.loads(r["evidence"] or "{}") for r in history]
+    for r in history:
+        if r["number"] not in observations:
+            observations[r["number"]]=json.loads(r["evidence"] or "{}")
+    evidence=[observations[r["number"]] for r in history]
+    lines+=section(cfg["cases"],first,observations)
     lines.append("\n## Measurements")
     for key in ("cost","ms","tokens"):
         vals=[o[key] for o in evidence if key in o]
         lines.append(f"\n{key} {'(USD millionths)' if key=='cost' else ''} measured total {sum(vals) if vals else 'unknown'}, {len(evidence)-len(vals)} missing.")
     lines+=["","## Attempt history",""]
-    for r in history:
-        o=json.loads(r["evidence"] or "{}")
+    for r,o in zip(history,evidence):
         lines.append(f"- {r['number']} · {r['id']} · {o.get('actual','unknown')} · {r['verdict'] or 'OPEN'} · {r['reason'] or 'reconcile before resuming'} · {r['started']}")
         if o.get("events"): lines.append("  "+", ".join(f"{s} ({src} {ref})" for _,s,src,ref in o["events"]))
     lines+=["","Remaining cases — "+(", ".join(todo) or "none")]
@@ -383,7 +437,7 @@ def main():
     a.add_argument("--tool",action="append",default=[])
     a.add_argument("--visible",action="append",help="a name from the actual provider list, repeat for each")
     sub.add_parser("list")
-    for cmd in ("init","start","record","resume","report","compare","progress","review"):
+    for cmd in ("init","start","record","resume","report","compare","progress","review","import-history"):
         a=sub.add_parser(cmd)
         a.add_argument("run")
         if cmd in ("start","record"): a.add_argument("case")
@@ -400,6 +454,7 @@ def main():
             if a.cmd=="init":
                 db.execute("INSERT INTO plan VALUES (?)",(json.dumps(cfg),))
                 result={"planned":len(cfg["cases"]),"run":a.run}
+            elif a.cmd=="import-history": result=import_history(db,json.load(sys.stdin))
             elif a.cmd=="start": result=reserve(db,a.case,a.retry,a.reserve)
             elif a.cmd=="record": result=record(db,a.case,json.load(sys.stdin))
             elif a.cmd=="progress": result=progress(db)
