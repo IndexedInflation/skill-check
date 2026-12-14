@@ -4,7 +4,11 @@ import sys, argparse, json, hashlib, re
 sys.dont_write_bytecode=True
 import check
 
-def build(target, configs, bank, level, budget, retries):
+REMINDER = (" Before starting, check the available skills. If one clearly fits,"
+            " read its full instructions first. Skip unrelated skills.")
+
+
+def build(target, configs, bank, level, budget, retries, reminder=False):
     check.require(len(set(configs))==len(configs)>0,"duplicate or empty configuration list")
     check.require(type(bank)==list and bank,"case list required")
     check.require(retries>=0,"invalid retry allowance")
@@ -27,21 +31,33 @@ def build(target, configs, bank, level, budget, retries):
             if row.get("kind") in {"blind","indirect"}:
                 name=re.escape(entry["name"]).replace(r"\-",r"[-_ ]")
                 check.require(not re.search(r"(?<!\w)"+name+r"(?!\w)|SKILL\.md|\.agents/skills",prompt,re.I),"blind prompt leaks skill or path")
-            check.require(not set(row)&{"config","promptHash"},"do not override configuration or hash")
+            check.require(not set(row)&{"config","promptHash","reminder"},"do not override configuration, hash or reminder")
+            check.require(not prompt.rstrip().endswith(REMINDER.strip()),"provide the original unassisted prompt")
+            if reminder:
+                check.require(row["kind"] in {"blind","indirect","negative"}, "use natural cases and negatives for the reminder")
+                row["reminder"]=True
+                prompt+=REMINDER
+            if row.get("mode")=="historical":
+                row.update(entry=entry["entry"],target=entry["name"])
             row.update(id=f"p{i}-"+row["id"],config=config,promptHash=check.digest(prompt))
             cases.append(row)
     return check.plan(dict(target=entry["name"],fingerprint=entry["fingerprint"],cases=cases,
                            limit=len(cases)+retries,budget=budget,level=level))
 
 if __name__=="__main__":
+    if sys.argv[1:]==["--show-reminder"]:
+        print(REMINDER,end="")
+        sys.exit(0)
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("target")
     p.add_argument("configs",nargs="+")
     p.add_argument("--level",choices=["quick","deep","stress"],default="quick")
     p.add_argument("--budget",type=int,default=0)
     p.add_argument("--retries",type=int,default=0)
+    p.add_argument("--reminder",action="store_true",help="Freeze a separate assisted run, including the same cue on negatives")
     a=p.parse_args()
+
     try:
-        print(json.dumps(build(a.target,a.configs,json.load(sys.stdin),a.level,a.budget,a.retries),indent=2))
+        print(json.dumps(build(a.target,a.configs,json.load(sys.stdin),a.level,a.budget,a.retries,a.reminder),indent=2))
     except (ValueError,TypeError,KeyError,AttributeError) as exc:
         sys.exit(str(exc) if type(exc) is ValueError else "Invalid case bank")

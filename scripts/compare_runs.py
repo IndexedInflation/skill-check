@@ -1,5 +1,6 @@
 """Matched first-attempt comparisons. Separate coverage loss from behavioural regression."""
 from statistics import median
+from reads import label
 
 def matched(ca, cb, ha, hb):
     def by_case(cfg, history):
@@ -28,7 +29,7 @@ def matched(ca, cb, ha, hb):
         if (before,after)==("passed","failed"): regressed.append(key)
         if before in ("passed","failed") and after not in ("passed","failed"): coverage_lost.append(key)
         if before!=after or before!="passed": continue
-        group=(c["config"],c["mode"],c["kind"],bool(c.get("holdout")))
+        group=(c["config"],c["mode"],label(c),bool(c.get("holdout")))
         series=samples.setdefault(group,{"ms":[],"tokens":[],"cost":[]})
         old,new=(json.loads(r["evidence"]) for r in (x,y))
         for field,values in series.items():

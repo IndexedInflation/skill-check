@@ -14,14 +14,14 @@ The helper checks for target-name leaks in blind cases, hashes prompts, adds con
 
 ## Example
 
-Run `python3 scripts/check.py scan research-tool`. Copy the target fingerprint to a plan like this. This example is one no-spend archival check, not a fresh test. Store a separate private rubric mapping each case to its sanitised prompt, expected answers, controls, permitted alternatives and supporting evidence IDs. For repeatable comparisons use the SHA-256 of the exact sanitised prompt in the optional promptHash field.
+Run `python3 scripts/check.py scan research-tool`. Copy the target fingerprint to a plan like this. This is a local fixture. For past chats use [historical evidence](optimization.md) instead. Store a separate private rubric mapping each case to its sanitised prompt, expected answers, controls, permitted alternatives and supporting evidence IDs. For repeatable comparisons use the SHA-256 of the exact sanitised prompt in the optional promptHash field.
 
 ```json
 {
   "target":"research-tool","level":"quick","fingerprint":"REPLACE_WITH_SCAN_FINGERPRINT",
   "limit":2,"budget":0,
   "cases":[
-    {"id":"a1","config":"provider/model/profile","kind":"blind","mode":"historical",
+    {"id":"a1","config":"provider/model/profile","kind":"blind","mode":"fixture",
      "rubric":"region-volume-v1","steps":["reused","verified"]}
   ]
 }

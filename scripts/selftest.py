@@ -4,6 +4,7 @@ import json, os, sqlite3, subprocess, sys, tempfile, unittest
 from pathlib import Path
 sys.dont_write_bytecode=True
 import check as sc
+from test_optimizer import Optimization
 from trace import extract
 
 def case(i="test",**opts):
@@ -307,6 +308,118 @@ class Checks(unittest.TestCase):
         report=sc.summary(self.db(plan(*cc)))
         self.assertNotIn("not comparable",report)
         self.assertEqual(report.count("same · demo/"),4)
+
+    def test_read_counts(self):
+        from reads import classify
+        c=case()
+        self.assertEqual(classify(c,obs()),"read")
+        for other in (obs(actual="different"),obs(clean=False),obs(complete=False),
+                      obs(fault="wrong-version"),obs(block="quota"),
+                      obs(events=[[1,"loaded","injection","forced"]])):
+            self.assertEqual(classify(c,other),"unknown")
+        self.assertEqual(classify(c,obs(fault="late")),"late")
+        self.assertEqual(classify(c,obs(fault="wrong-result")),"read")
+        self.assertEqual(classify(c,obs(events=obs()["events"][1:])),"miss")
+        self.assertEqual(classify(c,obs(events=[[1,"applied","artifact","work"],[2,"loaded","trace","late"]])),"late")
+    def test_read_after_recovery(self):
+        db=self.db(plan(case()))
+        events=[[0,"blocked","trace","bad-name"],[1,"recovered","trace","retry"],
+                [2,"loaded","trace","full-body"],[3,"applied","artifact","work"],[4,"verified","review","ok"]]
+        with db: sc.reserve(db,"test")
+        with db: sc.record(db,"test",obs(events=events))
+        self.assertIn("|1/1|0|0|0|1|",sc.summary(db))
+
+    def test_first_read_only(self):
+        db=self.db(plan(case(),case("future")))
+        with db: sc.reserve(db,"test")
+        with db: sc.record(db,"test",obs(events=obs()["events"][1:]))
+        with db: sc.reserve(db,"test",True)
+        with db: sc.record(db,"test",obs(session="later"))
+        self.assertIn("|0/2|1|0|1|",sc.summary(db))
+    def test_read_without_good_answer(self):
+        db=self.db(plan(case()))
+        with db: sc.reserve(db,"test")
+        with db: sc.record(db,"test",obs(fault="wrong-result"))
+        report=sc.summary(db)
+        self.assertIn("|1/1|0|0|0|",report)
+        self.assertIn("|0/1|",report)
+
+    def test_separate_reminder(self):
+        from plan import build, REMINDER
+        skill=self.home/"tiny"
+        skill.mkdir()
+        (skill/"SKILL.md").write_text("---\nname: tiny\ndescription: exercise\n---\n")
+        bank=[dict(id="a",mode="live",kind="blind",steps=["loaded","verified"],rubric="task",prompt="Please help me practise."),
+              dict(id="b",mode="live",kind="negative",steps=["skipped","verified"],rubric="task",prompt="Add 7 and 2.")]
+        args=(str(skill),["demo/light"],bank,"quick",0,0)
+        plain, assisted=build(*args),build(*args,reminder=True)
+        for row,raw in zip(assisted["cases"],bank):
+            self.assertEqual(row["promptHash"],sc.digest(raw["prompt"]+REMINDER))
+        a,b=self.db(plain),self.db(assisted,"assisted")
+        self.assertEqual(set(sc.compare(a,b)["changes"].values()),{"not comparable"})
+        self.assertIn("assisted-negative",sc.summary(b))
+        self.assertIn("assisted-natural",sc.summary(b))
+        self.assertNotIn("assisted",sc.summary(a))
+        bank[0]["prompt"]="Use tiny"
+        with self.assertRaises(ValueError): build(*args,reminder=True)
+
+    def test_exact_read(self):
+        entry="---\nname: tiny\n---\n# Example\nFull instructions."
+        result='<skill_content name="tiny">\n# Skill: tiny\n\n# Example\nFull instructions.\n</skill_content>'
+        def event(output,**extra):
+            return dict(type="dynamic_tool",position=1,status="completed",
+                        text=json.dumps(dict(toolName="skill",input=dict(name="tiny"),output=output)),**extra)
+        self.assertEqual(extract([event(result)],"tiny",entry)[0]["candidate"],"body-match")
+        for bad in (event(result.replace("Full instructions.","Old version.")),
+                    event(result.replace("tiny","other")),event(result,textTruncated=True),
+                    dict(event(result),status="failed"),event(None),event("claim "+result)):
+            self.assertEqual(extract([bad],"tiny",entry)[0]["candidate"],"load-attempt")
+
+    def test_unexpected_skill_attempts(self):
+        def failed(name,position):
+            return dict(type="dynamic_tool",position=position,status="failed",
+                        text=json.dumps(dict(toolName="skill",input=dict(name=name))))
+        data=[failed("<value#aaa>\ntiny",1),failed("private-other",2),failed("tiny",3)]
+        self.assertFalse(extract(data[:2],"tiny","test"))
+        found=extract(data,"tiny","test",include_attempts=True)
+        self.assertEqual([x["candidate"] for x in found],
+                         ["malformed-target-attempt","other-skill-attempt","load-attempt"])
+        self.assertNotIn("private-other",str(found))
+        self.assertFalse(extract([dict(data[0],visibility="inherited")],"tiny"))
+
+    def test_reminder_replay(self):
+        from reminder import compare, prepare, REMINDER
+        prompts={"a":"Can we practise?", "b":"Just add two and three."}
+        cases=[case("a"), case("b",kind="negative",steps=["skipped","verified"])]
+        def make(guided):
+            return plan(*(dict(c, promptHash=sc.digest(prompts[c["id"]]+(REMINDER if guided else "")),
+                               **({"reminder":True} if guided else {})) for c in cases))
+        a,b=self.db(make(False)),self.db(make(True),"guided")
+        self.assertEqual(prepare(make(True)["cases"][0],prompts["a"]),prompts["a"]+REMINDER)
+        with self.assertRaises(ValueError): compare(a,b,dict(prompts,a="Changed"))
+        with self.assertRaises(ValueError): compare(b,a,prompts)
+        with self.assertRaises(ValueError): compare(a,b,{"a":prompts["a"]})
+        pending=compare(a,b,prompts)[0]
+        self.assertEqual((pending["unknownPairs"],pending["plannedNegatives"],pending["plannedPositives"]),(2,1,1))
+        for db,tag in [(a,"plain"),(b,"guided")]:
+            with db: sc.reserve(db,"a")
+            with db: sc.record(db,"a",obs(session=tag,events=obs()["events"][int(db is a):]))
+            with db: sc.reserve(db,"b")
+            skip=[[1,"skipped","trace","none"],[2,"verified","review","answer"]]
+            with db: sc.record(db,"b",obs(session=tag+"neg",events=skip if db is a else obs()["events"]))
+        pair=compare(a,b,prompts)[0]
+        self.assertEqual(pair["assistedReadsAfterInterruption"],0)
+        self.assertEqual((pair["gained"],pair["lost"],pair["assistedTaskPasses"]),(1,0,1))
+        self.assertEqual((pair["plainUnwanted"],pair["assistedUnwanted"]),(0,1))
+        with b: b.execute("UPDATE attempts SET session=? WHERE id='a'",(sc.digest("plain"),))
+        with self.assertRaises(ValueError): compare(a,b,prompts)
+
+    def test_offline_bulk(self):
+        from bulk import run
+        result = run(12)
+        self.assertEqual((result["checks"], result["hits"]), (120, 12))
+        for key in ("missed", "falseMatches", "incorrectControls"):
+            self.assertEqual(result[key], 0)
 
     def test_oracle(self):
         from stress import accept
